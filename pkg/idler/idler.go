@@ -121,6 +121,8 @@ func (i *Idler) IdleOwner(ctx context.Context, ownerWithGVR *owners.ObjectWithGV
 		return i.stopVirtualMachine(ctx, ownerWithGVR)
 	case "AnsibleAutomationPlatform":
 		return i.idleAAP(ctx, ownerWithGVR)
+	case "ArgoCD":
+		return i.idleArgoCD(ctx, ownerWithGVR)
 	case "Claw":
 		return i.idleClaw(ctx, ownerWithGVR)
 	case "ServingRuntime":

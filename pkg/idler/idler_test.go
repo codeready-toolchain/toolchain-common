@@ -286,6 +286,26 @@ func TestIdleOwnerKindMatrix(t *testing.T) {
 			},
 		},
 		{
+			name: "ArgoCD",
+			kind: "ArgoCD",
+			prepare: func(t *testing.T, dynamicClient *fakedynamic.FakeDynamicClient, _ *fakescale.FakeScaleClient) *owners.ObjectWithGVR {
+				obj := &unstructured.Unstructured{Object: map[string]any{
+					"apiVersion": "argoproj.io/v1alpha1",
+					"kind":       "ArgoCD",
+					"metadata":   map[string]any{"name": "argocd", "namespace": ns},
+				}}
+				gvr := schema.GroupVersionResource{Group: "argoproj.io", Version: "v1alpha1", Resource: "argocds"}
+				_, err := dynamicClient.Resource(gvr).Namespace(ns).Create(context.TODO(), obj, metav1.CreateOptions{})
+				require.NoError(t, err)
+				return &owners.ObjectWithGVR{Object: obj, GVR: &gvr}
+			},
+			assertIdle: func(t *testing.T, dynamicClient *fakedynamic.FakeDynamicClient, _ *fakescale.FakeScaleClient, owner *owners.ObjectWithGVR) {
+				got, err := dynamicClient.Resource(*owner.GVR).Namespace(ns).Get(context.TODO(), owner.Object.GetName(), metav1.GetOptions{})
+				require.NoError(t, err)
+				assert.Equal(t, "true", got.GetAnnotations()["gitops-operator.openshift.io/idled"])
+			},
+		},
+		{
 			name: "VirtualMachine",
 			kind: "VirtualMachine",
 			prepare: func(t *testing.T, _ *fakedynamic.FakeDynamicClient, _ *fakescale.FakeScaleClient) *owners.ObjectWithGVR {
@@ -426,6 +446,86 @@ func TestIdleFromPod(t *testing.T) {
 		assert.False(t, result.PodDeleteRecommended)
 		assertScaledToZero(t, clients.dynamicClient, appsv1.SchemeGroupVersion.WithResource("deployments"), ns, "app")
 		assertScaledToZero(t, clients.dynamicClient, appsv1.SchemeGroupVersion.WithResource("replicasets"), ns, "app-rs")
+	})
+
+	argoCDGVR := schema.GroupVersionResource{Group: "argoproj.io", Version: "v1alpha1", Resource: "argocds"}
+	argoCDStatefulSetPod := func(t *testing.T, clients *testClients) *corev1.Pod {
+		t.Helper()
+		argoCD := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "argoproj.io/v1alpha1",
+			"kind":       "ArgoCD",
+			"metadata":   map[string]any{"name": "argocd", "namespace": ns},
+		}}
+		_, err := clients.dynamicClient.Resource(argoCDGVR).Namespace(ns).Create(context.TODO(), argoCD, metav1.CreateOptions{})
+		require.NoError(t, err)
+
+		sts := &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "app-sts", Namespace: ns},
+			Spec:       appsv1.StatefulSetSpec{Replicas: &replicas},
+		}
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "app-sts-pod", Namespace: ns}}
+		require.NoError(t, controllerruntime.SetControllerReference(argoCD, sts, scheme.Scheme))
+		require.NoError(t, controllerruntime.SetControllerReference(sts, pod, scheme.Scheme))
+		createTyped(t, clients.dynamicClient, sts)
+		return pod
+	}
+
+	t.Run("SecondOwnerAlways idles ArgoCD CR and StatefulSet owned by it", func(t *testing.T) {
+		idler, clients := newTestIdler(t)
+		pod := argoCDStatefulSetPod(t, clients)
+
+		result, err := idler.IdleFromPod(context.TODO(), pod, Options{})
+		require.NoError(t, err)
+		assert.Equal(t, "ArgoCD", result.Kind)
+		assert.Equal(t, "argocd", result.Name)
+		assert.False(t, result.PodDeleteRecommended)
+		got, err := clients.dynamicClient.Resource(argoCDGVR).Namespace(ns).Get(context.TODO(), "argocd", metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, "true", got.GetAnnotations()["gitops-operator.openshift.io/idled"])
+		assertScaledToZero(t, clients.dynamicClient, appsv1.SchemeGroupVersion.WithResource("statefulsets"), ns, "app-sts")
+	})
+
+	t.Run("SecondOwnerAfterTimeout under 105% only annotates ArgoCD CR, defers StatefulSet scale-down", func(t *testing.T) {
+		idler, clients := newTestIdler(t)
+		pod := argoCDStatefulSetPod(t, clients)
+		start := metav1.NewTime(time.Now().Add(-time.Hour))
+		pod.Status.StartTime = &start
+
+		result, err := idler.IdleFromPod(context.TODO(), pod, Options{
+			SecondOwnerPolicy: SecondOwnerAfterTimeout,
+			PodTimeoutSeconds: 3600,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "ArgoCD", result.Kind)
+		assert.Equal(t, "argocd", result.Name)
+		assert.False(t, result.PodDeleteRecommended)
+		got, err := clients.dynamicClient.Resource(argoCDGVR).Namespace(ns).Get(context.TODO(), "argocd", metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, "true", got.GetAnnotations()["gitops-operator.openshift.io/idled"])
+		gotSts, err := clients.dynamicClient.Resource(appsv1.SchemeGroupVersion.WithResource("statefulsets")).Namespace(ns).Get(context.TODO(), "app-sts", metav1.GetOptions{})
+		require.NoError(t, err)
+		replicasVal, _, err := unstructured.NestedInt64(gotSts.Object, "spec", "replicas")
+		require.NoError(t, err)
+		assert.Equal(t, int64(3), replicasVal)
+	})
+
+	t.Run("SecondOwnerAfterTimeout over 105% idles both ArgoCD CR and StatefulSet", func(t *testing.T) {
+		idler, clients := newTestIdler(t)
+		pod := argoCDStatefulSetPod(t, clients)
+		start := metav1.NewTime(time.Now().Add(-3900 * time.Second))
+		pod.Status.StartTime = &start
+
+		result, err := idler.IdleFromPod(context.TODO(), pod, Options{
+			SecondOwnerPolicy: SecondOwnerAfterTimeout,
+			PodTimeoutSeconds: 3600,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "ArgoCD", result.Kind)
+		assert.False(t, result.PodDeleteRecommended)
+		got, err := clients.dynamicClient.Resource(argoCDGVR).Namespace(ns).Get(context.TODO(), "argocd", metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, "true", got.GetAnnotations()["gitops-operator.openshift.io/idled"])
+		assertScaledToZero(t, clients.dynamicClient, appsv1.SchemeGroupVersion.WithResource("statefulsets"), ns, "app-sts")
 	})
 
 	t.Run("unknown-only chain recommends pod delete", func(t *testing.T) {
@@ -724,6 +824,31 @@ func TestIdleAAPAndClawAlreadyIdled(t *testing.T) {
 	require.NoError(t, idler.IdleOwner(context.TODO(), &owners.ObjectWithGVR{Object: claw, GVR: &clawGVR}, Options{}))
 }
 
+func TestIdleArgoCDAlreadyIdled(t *testing.T) {
+	ns := "test-ns"
+	idler, clients := newTestIdler(t)
+
+	argoCD := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "argoproj.io/v1alpha1",
+		"kind":       "ArgoCD",
+		"metadata": map[string]any{
+			"name":        "argocd",
+			"namespace":   ns,
+			"annotations": map[string]any{"gitops-operator.openshift.io/idled": "true"},
+		},
+	}}
+	argoCDGVR := schema.GroupVersionResource{Group: "argoproj.io", Version: "v1alpha1", Resource: "argocds"}
+	_, err := clients.dynamicClient.Resource(argoCDGVR).Namespace(ns).Create(context.TODO(), argoCD, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	clients.dynamicClient.PrependReactor("patch", "argocds", func(action clienttest.Action) (bool, runtime.Object, error) {
+		require.Fail(t, "should not patch an already-idled ArgoCD CR")
+		return false, nil, nil
+	})
+
+	require.NoError(t, idler.IdleOwner(context.TODO(), &owners.ObjectWithGVR{Object: argoCD, GVR: &argoCDGVR}, Options{}))
+}
+
 type testClients struct {
 	dynamicClient *fakedynamic.FakeDynamicClient
 	scalesClient  *fakescale.FakeScaleClient
@@ -860,6 +985,12 @@ func allResourcesList(t *testing.T) []*metav1.APIResourceList {
 			GroupVersion: "apps.openshift.io/v1",
 			APIResources: []metav1.APIResource{
 				{Name: "deploymentconfigs", Namespaced: true, Kind: "DeploymentConfig"},
+			},
+		},
+		{
+			GroupVersion: "argoproj.io/v1alpha1",
+			APIResources: []metav1.APIResource{
+				{Name: "argocds", Namespaced: true, Kind: "ArgoCD"},
 			},
 		},
 	}
