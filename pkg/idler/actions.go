@@ -49,9 +49,36 @@ func (i *Idler) scaleToZero(ctx context.Context, objectWithGVR *owners.ObjectWit
 	return nil
 }
 
+// argoCDIdledAnnotation is set on an ArgoCD CR to let gitops-operator know that the
+// Argo CD managed workloads in this namespace were idled.
+const argoCDIdledAnnotation = "gitops-operator.openshift.io/idled"
+
 // idleAAP idles AAP instance if not already idled
 func (i *Idler) idleAAP(ctx context.Context, objectWithGVR *owners.ObjectWithGVR) error {
 	return i.idleBySpecBool(ctx, objectWithGVR, "idle_aap", "AAP")
+}
+
+// idleArgoCD annotates the ArgoCD CR as idled if not already annotated.
+func (i *Idler) idleArgoCD(ctx context.Context, objectWithGVR *owners.ObjectWithGVR) error {
+	name := objectWithGVR.Object.GetName()
+	logger := log.FromContext(ctx).WithValues("name", name)
+	if objectWithGVR.Object.GetAnnotations()[argoCDIdledAnnotation] == "true" {
+		logger.Info("ArgoCD CR is already annotated as idled")
+		return nil
+	}
+	logger.Info("Annotating ArgoCD CR as idled")
+
+	patch := fmt.Appendf(nil, `{"metadata":{"annotations":{%q:"true"}}}`, argoCDIdledAnnotation)
+	_, err := i.dynamicClient.
+		Resource(*objectWithGVR.GVR).
+		Namespace(objectWithGVR.Object.GetNamespace()).
+		Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{})
+	if err != nil {
+		return err
+	}
+
+	logger.Info("ArgoCD CR annotated as idled", "name", name)
+	return nil
 }
 
 // idleClaw idles a Claw instance if not already idled
